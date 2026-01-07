@@ -31,15 +31,15 @@ def _persist(key, value):
 
 
 def is_simple_disease_query(query: str) -> bool:
-    """Check if query is just a disease name (no boolean operators)."""
+    """Check if query is just a virus name (no boolean operators)."""
     query_lower = query.lower().strip()
     # Check for common boolean operators
     boolean_indicators = [" and ", " or ", " not ", "[title]", "[text word]", "[mesh]", "(", ")"]
     return not any(indicator in query_lower for indicator in boolean_indicators)
 
 
-def construct_full_query(disease_name: str) -> str:
-    """Construct full PubMed query from disease name."""
+def construct_full_query(virus_name: str) -> str:
+    """Construct full PubMed query from virus name."""
     # Standard text word terms
     text_word_terms = [
         "active site",
@@ -59,25 +59,25 @@ def construct_full_query(disease_name: str) -> str:
     text_word_clause = " OR ".join([f"({term}[Text Word])" for term in text_word_terms])
     
     # Construct full query
-    full_query = f"(({disease_name}[Title]) AND (protein)) AND (({text_word_clause}))"
+    full_query = f"(({virus_name}[Title]) AND (protein)) AND (({text_word_clause}))"
     
     return full_query
 
 
 def extract_disease_from_boolean_query(query: str) -> Optional[str]:
-    """Extract disease name from boolean query by looking for [Title] tag."""
-    # Look for pattern like "Disease Name[Title]" or "(Disease Name[Title])"
+    """Extract virus name from boolean query by looking for [Title] tag."""
+    # Look for pattern like "Virus Name[Title]" or "(Virus Name[Title])"
     match = re.search(r'\(?([^[\(]+)\[Title\]', query, re.IGNORECASE)
     if match:
-        disease_name = match.group(1).strip()
+        virus_name = match.group(1).strip()
         # Clean up parentheses and extra spaces
-        disease_name = disease_name.strip('()').strip()
-        return disease_name
+        virus_name = virus_name.strip('()').strip()
+        return virus_name
     return None
 
 
 def extract_disease_from_natural_language(query: str) -> Optional[str]:
-    """Extract disease name from natural language query using pattern matching."""
+    """Extract virus name from natural language query using pattern matching."""
     query_lower = query.lower()
     
     # Common virus/disease patterns (case-insensitive)
@@ -101,17 +101,17 @@ def extract_disease_from_natural_language(query: str) -> Optional[str]:
     for pattern in disease_patterns:
         match = re.search(pattern, query_lower, re.IGNORECASE)
         if match:
-            disease_name = match.group(1).strip()
+            virus_name = match.group(1).strip()
             # Capitalize properly
-            if 'influenza' in disease_name.lower():
-                if 'a' in disease_name.lower():
+            if 'influenza' in virus_name.lower():
+                if 'a' in virus_name.lower():
                     return "Influenza A"
-                elif 'b' in disease_name.lower():
+                elif 'b' in virus_name.lower():
                     return "Influenza B"
-                elif 'c' in disease_name.lower():
+                elif 'c' in virus_name.lower():
                     return "Influenza C"
             # For others, capitalize first letter of each word
-            return ' '.join(word.capitalize() for word in disease_name.split())
+            return ' '.join(word.capitalize() for word in virus_name.split())
     
     # Fallback: Try to extract first capitalized noun phrase
     # Look for patterns like "dengue virus", "influenza protein", etc.
@@ -130,7 +130,7 @@ def extract_disease_from_natural_language(query: str) -> Optional[str]:
 
 
 def sanitize_filename(name: str) -> str:
-    """Sanitize disease name for use in filename."""
+    """Sanitize virus name for use in filename."""
     # Convert to lowercase
     name = name.lower()
     # Replace spaces with underscores
@@ -151,17 +151,17 @@ def ensure_output_dir() -> str:
     return str(output_dir)
 
 
-def generate_output_filename(disease_name: Optional[str] = None, for_download: bool = False) -> str:
-    """Generate output filename: output/disease_LLM_findings_timestamp.csv
+def generate_output_filename(virus_name: Optional[str] = None, for_download: bool = False) -> str:
+    """Generate output filename: output/virus_LLM_findings_timestamp.csv
     
     Args:
-        disease_name: Name of the disease
+        virus_name: Name of the virus
         for_download: If True, return just filename (for Streamlit download). If False, return full path.
     """
     output_dir = ensure_output_dir()
     
-    if disease_name:
-        sanitized = sanitize_filename(disease_name)
+    if virus_name:
+        sanitized = sanitize_filename(virus_name)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"{sanitized}_LLM_findings_{timestamp}.csv"
     else:
@@ -306,7 +306,7 @@ def main():
     st.header("Section 1: Search PubMed")
     
     # Query input tabs
-    query_tab1, query_tab2, query_tab3 = st.tabs(["✨ Natural Language", "⚙️ PubMed Query", "🦠 Disease Name"])
+    query_tab1, query_tab2, query_tab3 = st.tabs(["✨ Natural Language", "⚙️ PubMed Query", "🦠 Virus Name"])
     
     with query_tab1:
         nl_query = st.text_area(
@@ -360,16 +360,16 @@ def main():
             st.session_state["query_type"] = "boolean"
     
     with query_tab3:
-        disease_name = st.text_input(
-            "Enter Disease Name",
+        virus_name = st.text_input(
+            "Enter Virus Name",
             placeholder="e.g., Influenza A, Dengue, SARS-CoV-2",
-            key="disease_name_input",
-            help="Enter just the disease name. The full query will be automatically constructed."
+            key="virus_name_input",
+            help="Enter just the virus name. The full query will be automatically constructed."
         )
-        if disease_name.strip():
-            constructed_query = construct_full_query(disease_name.strip())
+        if virus_name.strip():
+            constructed_query = construct_full_query(virus_name.strip())
             st.session_state["query_to_search"] = constructed_query
-            st.session_state["disease_name"] = disease_name.strip()
+            st.session_state["virus_name"] = virus_name.strip()
             st.session_state["query_type"] = "disease"
     
     # Display current query
@@ -394,24 +394,24 @@ def main():
         if not query.strip():
             st.warning("Please enter a query first.")
         else:
-            # Extract disease name for filename generation
-            disease_name = st.session_state.get("disease_name")
-            if not disease_name:
+            # Extract virus name for filename generation
+            virus_name = st.session_state.get("virus_name")
+            if not virus_name:
                 query_type = st.session_state.get("query_type", "unknown")
                 if query_type == "boolean":
-                    disease_name = extract_disease_from_boolean_query(query)
+                    virus_name = extract_disease_from_boolean_query(query)
                 elif query_type == "natural":
-                    disease_name = extract_disease_from_natural_language(st.session_state.get("nl_query_input", ""))
+                    virus_name = extract_disease_from_natural_language(st.session_state.get("nl_query_input", ""))
                 else:
                     # Try both methods
-                    disease_name = extract_disease_from_boolean_query(query)
-                    if not disease_name:
-                        disease_name = extract_disease_from_natural_language(query)
+                    virus_name = extract_disease_from_boolean_query(query)
+                    if not virus_name:
+                        virus_name = extract_disease_from_natural_language(query)
             
-            # Store disease name for later use
-            if disease_name:
-                st.session_state["extracted_disease_name"] = disease_name
-                st.info(f"📝 Detected disease: **{disease_name}**")
+            # Store virus name for later use
+            if virus_name:
+                st.session_state["extracted_virus_name"] = virus_name
+                st.info(f"📝 Detected virus: **{virus_name}**")
             
             try:
                 min_parts = mindate.strip().split("/")
@@ -704,9 +704,9 @@ def main():
                 )
         else:
             st.info("No features extracted.")
-            disease_name = st.session_state.get("disease_name") or st.session_state.get("extracted_disease_name")
-            json_filepath = generate_output_filename(disease_name, for_download=False).replace(".csv", ".json")
-            json_filename = generate_output_filename(disease_name, for_download=True).replace(".csv", ".json")
+            virus_name = st.session_state.get("virus_name") or st.session_state.get("extracted_virus_name")
+            json_filepath = generate_output_filename(virus_name, for_download=False).replace(".csv", ".json")
+            json_filename = generate_output_filename(virus_name, for_download=True).replace(".csv", ".json")
             
             # Save JSON to output folder even if no CSV
             with open(json_filepath, 'w', encoding='utf-8') as f:
