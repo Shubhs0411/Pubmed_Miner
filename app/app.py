@@ -805,6 +805,249 @@ def main():
     elif uploaded_file is not None:
         st.warning("Please run LLM extraction first to compare with ground truth.")
 
+    # Section 5: LLM Judge Verification
+    st.markdown("---")
+    st.markdown("### Section 5: LLM Judge Verification")
+    st.markdown("Use an LLM to verify extraction quality by checking feature accuracy, context correctness, and completeness.")
+
+    if st.session_state.get("batch_results"):
+        # Editable judge prompt
+        with st.expander("✏️ Edit Judge Verification Questions", expanded=False):
+            from llm.prompts import PROMPTS
+
+            judge_prompt_edit = st.text_area(
+                "Judge Verification Prompt",
+                value=PROMPTS.judge_prompt,
+                height=400,
+                help="Customize the verification questions the LLM judge will use. Variables: {paper_excerpt}, {virus}, {protein}, {mutation}, {effect}, {quote}"
+            )
+
+            if st.button("Reset to Default Judge Prompt"):
+                st.session_state["judge_prompt_override"] = None
+                st.rerun()
+
+            if judge_prompt_edit != PROMPTS.judge_prompt:
+                st.session_state["judge_prompt_override"] = judge_prompt_edit
+                st.info("Using custom judge prompt. Click 'Reset' to restore defaults.")
+
+        # Judge verification controls
+        col1, col2 = st.columns([3, 1])
+
+        with col1:
+            st.markdown("**Select papers to verify:**")
+            verify_all = st.checkbox("Verify all papers", value=True)
+
+            if not verify_all:
+                available_pmids = list(st.session_state["batch_results"].keys())
+                selected_pmids_for_judge = st.multiselect(
+                    "Select PMIDs for verification",
+                    options=available_pmids,
+                    default=available_pmids[:3] if len(available_pmids) >= 3 else available_pmids
+                )
+            else:
+                selected_pmids_for_judge = list(st.session_state["batch_results"].keys())
+
+        with col2:
+            st.markdown("**Actions:**")
+            run_judge_btn = st.button("🔍 Run Judge Verification", type="primary", use_container_width=True)
+
+        # Run judge verification
+        if run_judge_btn:
+            if not selected_pmids_for_judge:
+                st.warning("Please select at least one paper to verify.")
+            else:
+                try:
+                    from llm import judge
+
+                    # Get custom prompt if set
+                    custom_judge_prompt = st.session_state.get("judge_prompt_override")
+
+                    # Prepare LLM config for judge
+                    judge_meta = {
+                        "model_choice": model_choice,
+                        "model_name": model_name,
+                        "api_key": api_key,
+                        "api_url": api_url if "Custom" in model_choice else None,
+                        "extra_headers": extra_headers if "Custom" in model_choice else {},
+                        "timeout": 60
+                    }
+
+                    # Run verification
+                    progress_bar = st.progress(0)
+                    status_text = st.empty()
+
+                    verified_results = {}
+                    total = len(selected_pmids_for_judge)
+
+                    for idx, pmid in enumerate(selected_pmids_for_judge):
+                        status_text.text(f"Verifying {pmid}... ({idx + 1}/{total})")
+
+                        entry = st.session_state["batch_results"][pmid]
+                        if entry.get("status") != "ok":
+                            verified_results[pmid] = entry
+                            continue
+
+                        result = entry["result"]
+                        paper_text = entry.get("paper_text", "")
+
+                        # Verify all features in this paper
+                        verified_result = judge.verify_all_features(
+                            result,
+                            paper_text,
+                            judge_meta,
+                            custom_judge_prompt
+                        )
+
+                        verified_results[pmid] = {
+                            "status": "ok",
+                            "result": verified_result,
+                            "paper_text": paper_text
+                        }
+
+                        progress_bar.progress((idx + 1) / total)
+
+                    # Store verified results
+                    st.session_state["verified_results"] = verified_results
+
+                    status_text.empty()
+                    progress_bar.empty()
+                    st.success("✅ Judge verification complete!")
+
+                except Exception as e:
+                    st.error(f"Error running judge verification: {e}")
+                    import traceback
+                    st.code(traceback.format_exc())
+
+        # Display verification results
+        if st.session_state.get("verified_results"):
+            st.markdown("---")
+            st.markdown("#### Verification Results")
+
+            from llm import judge
+
+            # Calculate statistics
+            verified_batch = list(st.session_state["verified_results"].values())
+            verified_batch = [v["result"] for v in verified_batch if v.get("status") == "ok"]
+
+            if verified_batch:
+                stats = judge.get_verification_stats(verified_batch)
+
+                # Display metrics
+                col1, col2, col3, col4 = st.columns(4)
+
+                with col1:
+                    st.metric("Total Features", stats["total_features"])
+                with col2:
+                    st.metric("✅ Passed", stats["passed"],
+                             delta=f"{stats['passed'] / max(stats['total_features'], 1) * 100:.0f}%")
+                with col3:
+                    st.metric("⚠️ Warned", stats["warned"],
+                             delta=f"{stats['warned'] / max(stats['total_features'], 1) * 100:.0f}%")
+                with col4:
+                    st.metric("❌ Failed", stats["failed"],
+                             delta=f"{stats['failed'] / max(stats['total_features'], 1) * 100:.0f}%")
+
+                # Display average scores
+                st.markdown("**Average Scores:**")
+                col1, col2, col3, col4 = st.columns(4)
+
+                with col1:
+                    st.metric("Overall", f"{stats['avg_overall_score']:.2f}")
+                with col2:
+                    st.metric("Feature Accuracy", f"{stats['avg_feature_accuracy']:.2f}")
+                with col3:
+                    st.metric("Context Correctness", f"{stats['avg_context_correctness']:.2f}")
+                with col4:
+                    st.metric("Completeness", f"{stats['avg_completeness']:.2f}")
+
+                # Show detailed results for each paper
+                with st.expander("📋 Detailed Verification Results", expanded=False):
+                    for pmid, entry in st.session_state["verified_results"].items():
+                        if entry.get("status") != "ok":
+                            continue
+
+                        result = entry["result"]
+                        features = result.get("sequence_features", [])
+
+                        st.markdown(f"**PMID: {pmid}**")
+
+                        for idx, feature in enumerate(features, 1):
+                            verification = feature.get("judge_verification")
+                            if not verification:
+                                continue
+
+                            verdict = verification.get("verdict", "UNKNOWN")
+                            verdict_icon = {"PASS": "✅", "WARN": "⚠️", "FAIL": "❌"}.get(verdict, "❓")
+
+                            mutation = feature.get("mutation") or feature.get("target_token", "Unknown")
+                            protein = feature.get("protein", "Unknown")
+
+                            with st.container():
+                                st.markdown(f"{verdict_icon} **Feature {idx}: {mutation}** ({protein})")
+                                st.caption(f"Overall Score: {verification.get('overall_score', 0):.2f} | Verdict: {verdict}")
+
+                                # Show feedback
+                                feedback = verification.get("feedback", "")
+                                if feedback:
+                                    st.info(feedback)
+
+                                # Show issues if any
+                                issues = verification.get("issues_found", [])
+                                if issues:
+                                    st.warning("Issues: " + ", ".join(issues))
+
+                                st.markdown("---")
+
+                # Export verified results as CSV
+                st.markdown("#### Export Verified Results")
+
+                filter_by_verdict = st.multiselect(
+                    "Filter by verdict",
+                    options=["PASS", "WARN", "FAIL"],
+                    default=["PASS", "WARN", "FAIL"]
+                )
+
+                if st.button("📥 Download Verified CSV"):
+                    from pipeline import simple_csv
+
+                    # Flatten verified results
+                    flat_results = {}
+                    for pmid, entry in st.session_state["verified_results"].items():
+                        if entry.get("status") != "ok":
+                            continue
+
+                        result = entry["result"]
+                        features = result.get("sequence_features", [])
+
+                        # Filter by verdict
+                        filtered_features = [
+                            f for f in features
+                            if f.get("judge_verification", {}).get("verdict") in filter_by_verdict
+                        ]
+
+                        if filtered_features:
+                            flat_results[pmid] = {
+                                "status": "ok",
+                                "result": {
+                                    "paper": result.get("paper", {}),
+                                    "sequence_features": filtered_features
+                                }
+                            }
+
+                    if not flat_results:
+                        st.warning("No features match the selected verdict filters.")
+                    else:
+                        csv_data = simple_csv.to_csv(flat_results, include_judge=True)
+
+                        st.download_button(
+                            label="Download Verified CSV",
+                            data=csv_data,
+                            file_name=f"verified_results_{filter_by_verdict}_{'_'.join(map(str, selected_pmids_for_judge[:3]))}.csv",
+                            mime="text/csv"
+                        )
+    else:
+        st.info("Run LLM extraction first (Section 3) before using judge verification.")
+
 
 if __name__ == "__main__":
     main()

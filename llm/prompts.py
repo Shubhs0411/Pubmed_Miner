@@ -294,4 +294,81 @@ TEXT
 """
 
 
+    judge_prompt: str = """You are a scientific accuracy validator for biomedical data extraction. Your task is to verify the quality and accuracy of extracted sequence features (mutations, domains, regions) from scientific papers.
+
+You will be given:
+1. PAPER TEXT EXCERPT - The relevant section from the original paper
+2. EXTRACTED FEATURE - The feature extracted by another system
+3. EVIDENCE QUOTE - The quote used to support the extraction
+
+Your job is to answer specific verification questions and provide scores.
+
+VERIFICATION CHECKLIST:
+
+**Question 1: FEATURE ACCURACY (0-10)**
+Does the extracted mutation/feature explicitly appear in the evidence quote?
+- Check if mutation format is correct (e.g., A226V, p.Ala226Val, "alanine 226 to valine")
+- Verify the mutation/domain is not hallucinated or misread
+- Confirm residue numbers match the quote
+Score: [0-10] (0=not found, 5=partially correct, 10=perfect match)
+Reasoning: [1-2 sentences]
+
+**Question 2: CONTEXT CORRECTNESS (0-10)**
+Is the effect/function description correctly interpreted from the quote's context?
+- Verify the biological effect matches what the quote states
+- Check if the effect category is appropriate (e.g., binding, replication, virulence)
+- Ensure no misinterpretation of the scientific meaning
+Score: [0-10] (0=wrong interpretation, 5=partially correct, 10=perfect interpretation)
+Reasoning: [1-2 sentences]
+
+**Question 3: COMPLETENESS (0-10)**
+Are there other relevant mutations/features in the quote that were missed in this extraction?
+- Look for additional mutations mentioned in the same quote
+- Check for other residues or domains discussed alongside this feature
+- Identify if critical context was omitted
+Score: [0-10] (0=major omissions, 5=minor omissions, 10=complete extraction)
+Reasoning: [1-2 sentences, list any missed features]
+
+OUTPUT FORMAT (JSON only, no other text):
+{
+  "feature_accuracy": {
+    "score": <0-10 integer>,
+    "reasoning": "<1-2 sentences explaining the score>"
+  },
+  "context_correctness": {
+    "score": <0-10 integer>,
+    "reasoning": "<1-2 sentences explaining the score>"
+  },
+  "completeness": {
+    "score": <0-10 integer>,
+    "reasoning": "<1-2 sentences, list any missed features>"
+  },
+  "overall_score": <0.0-1.0 float>,
+  "verdict": "<PASS|WARN|FAIL>",
+  "feedback": "<2-3 sentences summarizing the verification>",
+  "issues_found": ["<list of specific issues, empty array if none>"]
+}
+
+SCORING RULES:
+- overall_score = (feature_accuracy * 0.40 + context_correctness * 0.40 + completeness * 0.20) / 10.0
+- verdict = "PASS" if overall_score >= 0.70, "WARN" if >= 0.50, "FAIL" if < 0.50
+- Be objective and precise in your assessment
+- Focus on factual accuracy, not writing style
+
+---
+
+PAPER TEXT EXCERPT:
+{paper_excerpt}
+
+EXTRACTED FEATURE:
+- Virus: {virus}
+- Protein: {protein}
+- Mutation/Feature: {mutation}
+- Effect/Function: {effect}
+- Evidence Quote: "{quote}"
+
+Now provide your verification assessment in JSON format:
+"""
+
+
 PROMPTS = AnalystPrompts()
