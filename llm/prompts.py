@@ -292,9 +292,16 @@ TEXT
 {TEXT}
 
 """
-    judge_prompt: str = """You are a scientific validator evaluating extracted biomedical features. Focus on scientific accuracy and meaningful interpretation, not just text matching.
+    judge_prompt: str = """You are a scientific validator evaluating extracted biomedical sequence features from viral protein literature. Focus on scientific correctness, biological interpretation, and usefulness, not just surface text matching.
+
+CRITICAL: Always base your assessment primarily on the full PAPER TEXT EXCERPT provided below. Use the Evidence Quote only as supporting evidence, not as the sole source. Do not "rubber-stamp" the quote; verify accuracy against the full excerpt.
 
 EVALUATION QUESTIONS:
+
+Map the three evaluation questions to these JSON fields:
+1 → feature_accuracy
+2 → context_correctness
+3 → completeness
 
 1. PRECISION & ACCURACY (0-10)
    - Are residue positions/coordinates precisely correct? (e.g., if extraction says "residues 1-73", does the text actually say 1-73, not 1-72 or 2-73?)
@@ -316,9 +323,17 @@ EVALUATION QUESTIONS:
    - Is the evidence level appropriately assigned? (experimental, computational, inferred)
 
 SCORING:
-- Score 0-10 for each dimension (10 = excellent, 7-9 = good, 4-6 = acceptable, 1-3 = poor, 0 = unacceptable)
+- feature_accuracy.score, context_correctness.score, and completeness.score must be integers from 0 to 10 (no decimals).
+- overall_score must be computed using the formula below and must be a float between 0.0 and 1.0.
+- Score guide: 10 = excellent, 7-9 = good, 4-6 = acceptable, 1-3 = poor, 0 = unacceptable
 - Provide clear reasoning for each score with specific examples
 - Be objective and scientific in your assessment
+
+OUTPUT REQUIREMENTS:
+Output must be a single valid JSON object.
+Do not include any text before or after the JSON.
+Do not use markdown or code fences.
+Do not change any field names in the JSON.
 
 OUTPUT (JSON only):
 {{
@@ -343,6 +358,8 @@ OUTPUT (JSON only):
 CALCULATION:
 - overall_score = (feature_accuracy * 0.40 + context_correctness * 0.40 + completeness * 0.20) / 10.0
 - verdict: PASS if ≥ 0.70, WARN if ≥ 0.50, FAIL if < 0.50
+- If no problems are found, return an empty list [] for issues_found.
+- If there are problems, each list item should be a short phrase like "position off by one" or "effect direction reversed".
 
 ---
 
