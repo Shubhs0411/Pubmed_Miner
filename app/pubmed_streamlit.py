@@ -10,6 +10,8 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from typing import Dict, Optional
+from llm.prompts import PROMPTS
+
 
 from services.pmc import get_last_fetch_source
 from services.pubmed import (
@@ -840,6 +842,250 @@ def main():
             st.error(f"Error processing ground truth file: {e}")
     elif uploaded_file is not None:
         st.warning("Please run LLM extraction first to compare with ground truth.")
+    
+    # Section 5: LLM Judge Verification
+    st.markdown("---")
+    st.markdown("### Section 5: LLM Judge Verification")
+
+    if st.session_state.get("batch_results"):
+        available_pmids = list(st.session_state["batch_results"].keys())
+        
+        selected_pmids_for_judge = st.multiselect(
+            "Select papers to verify",
+            options=available_pmids,
+            default=available_pmids,
+            help="Select which papers to run judge verification on"
+        )
+        
+        # Editable prompt (same style as Section 3)
+        with st.expander("📝 Edit Judge Prompt", expanded=False):
+            current_prompt = st.session_state.get("judge_prompt_override") or PROMPTS.judge_prompt
+            edited_prompt = st.text_area(
+                "Full Prompt",
+                value=current_prompt,
+                height=400,
+                help="Customize verification questions. Variables: {paper_excerpt}, {virus}, {protein}, {mutation}, {effect}, {quote}",
+                key="judge_prompt_editor"
+            )
+            
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("💾 Save Prompt", key="save_judge_prompt"):
+                    st.session_state["judge_prompt_override"] = edited_prompt
+                    st.success("✅ Prompt updated!")
+            with col2:
+                if st.button("🔄 Reset to Default", key="reset_judge_prompt"):
+                    st.session_state["judge_prompt_override"] = None
+                    st.success("✅ Reset to default.")
+                    st.rerun()
+        
+        # Run Verification button (at the end)
+        run_judge_btn = st.button("🔍 Run Verification", type="primary")
+
+        # Run judge verification
+        if run_judge_btn:
+            if not selected_pmids_for_judge:
+                st.warning("Please select at least one paper to verify.")
+                st.stop()
+            else:
+                try:
+                    from llm import judge
+
+                    # Get custom prompt if set
+                    custom_judge_prompt = st.session_state.get("judge_prompt_override")
+
+                    # Helper function to filter features (same logic as CSV filtering)
+                    def filter_features(features):
+                        """Filter features using same logic as CSV export."""
+                        filtered = []
+                        for feat in features:
+                            if not isinstance(feat, dict):
+                                continue
+                            
+                            feature_obj = feat.get("feature", {})
+                            feature_name = (feature_obj.get("name_or_label") or "").strip()
+                            quote = (feat.get("evidence_snippet") or "").strip()
+                            
+                            # Extract position
+                            start_pos = None
+                            end_pos = None
+                            single_pos = None
+                            
+                            residue_positions = feature_obj.get("residue_positions", [])
+                            if residue_positions and isinstance(residue_positions, list) and len(residue_positions) > 0:
+                                first_pos = residue_positions[0]
+                                if isinstance(first_pos, dict):
+                                    try:
+                                        start_pos = int(first_pos.get("start")) if first_pos.get("start") is not None else None
+                                        end_pos = int(first_pos.get("end")) if first_pos.get("end") is not None else None
+                                    except (ValueError, TypeError):
+                                        pass
+                            
+                            if start_pos is None and end_pos is None:
+                                specific_residues = feature_obj.get("specific_residues", [])
+                                if specific_residues and isinstance(specific_residues, list) and len(specific_residues) > 0:
+                                    first_res = specific_residues[0]
+                                    if isinstance(first_res, dict):
+                                        try:
+                                            single_pos = int(first_res.get("position")) if first_res.get("position") is not None else None
+                                            if single_pos is not None:
+                                                start_pos = single_pos
+                                                end_pos = single_pos
+                                        except (ValueError, TypeError):
+                                            pass
+                            
+                            # Skip if has feature name but NO position
+                            if feature_name and start_pos is None and end_pos is None and single_pos is None:
+                                continue
+                            
+                            # Skip if has NO feature name AND NO position AND NO quote (empty row)
+                            if not feature_name and start_pos is None and end_pos is None and single_pos is None and not quote:
+                                continue
+                            
+                            # Keep if has position (even without feature name)
+                            filtered.append(feat)
+                        
+                        return filtered
+
+                    # Prepare LLM config for judge
+                    judge_meta = {
+                        "model_choice": model_choice,
+                        "model_name": model_name,
+                        "api_key": api_key,
+                        "api_url": custom_api_url if "Custom" in model_choice else None,
+                        "extra_headers": custom_headers_dict if "Custom" in model_choice else {},
+                        "timeout": custom_timeout if "Custom" in model_choice else 60
+                    }
+
+                    # Run verification
+                    progress_bar = st.progress(0)
+                    status_text = st.empty()
+
+                    verified_results = {}
+                    total = len(selected_pmids_for_judge)
+
+                    for idx, pmid in enumerate(selected_pmids_for_judge):
+                        status_text.text(f"Verifying {pmid}... ({idx + 1}/{total})")
+
+                        entry = st.session_state["batch_results"][pmid]
+                        if entry.get("status") != "ok":
+                            verified_results[pmid] = entry
+                            continue
+
+                        result = entry["result"].copy()
+                        features = result.get("sequence_features", [])
+                        
+                        # Filter features before judge verification
+                        filtered_features = filter_features(features)
+                        result["sequence_features"] = filtered_features
+                        
+                        # Get paper text from batch_papers
+                        batch_papers = st.session_state.get("batch_papers", {})
+                        paper_info = batch_papers.get(pmid, {})
+                        paper_text = paper_info.get("text", "")
+
+                        # Verify filtered features only
+                        verified_result = judge.verify_all_features(
+                            result,
+                            paper_text,
+                            judge_meta,
+                            custom_judge_prompt
+                        )
+
+                        verified_results[pmid] = {
+                            "status": "ok",
+                            "result": verified_result,
+                            "paper_text": paper_text
+                        }
+
+                        progress_bar.progress((idx + 1) / total)
+
+                    # Store verified results
+                    st.session_state["verified_results"] = verified_results
+
+                    status_text.empty()
+                    progress_bar.empty()
+                    st.success("✅ Judge verification complete!")
+
+                except Exception as e:
+                    st.error(f"Error running judge verification: {e}")
+                    import traceback
+                    st.code(traceback.format_exc())
+
+        # Display verification results
+        if st.session_state.get("verified_results"):
+            st.markdown("---")
+            st.markdown("#### Verification Results")
+
+            from llm import judge
+
+            # Calculate statistics
+            verified_batch = list(st.session_state["verified_results"].values())
+            verified_batch = [v["result"] for v in verified_batch if v.get("status") == "ok"]
+
+            if verified_batch:
+                stats = judge.get_verification_stats(verified_batch)
+
+                # Display metrics
+                col1, col2, col3, col4 = st.columns(4)
+
+                with col1:
+                    st.metric("Total Features", stats["total_features"])
+                with col2:
+                    st.metric("✅ Passed", stats["passed"],
+                             delta=f"{stats['passed'] / max(stats['total_features'], 1) * 100:.0f}%")
+                with col3:
+                    st.metric("⚠️ Warned", stats["warned"],
+                             delta=f"{stats['warned'] / max(stats['total_features'], 1) * 100:.0f}%")
+                with col4:
+                    st.metric("❌ Failed", stats["failed"],
+                             delta=f"{stats['failed'] / max(stats['total_features'], 1) * 100:.0f}%")
+
+                # Show detailed results (collapsed by default)
+                with st.expander("📋 View Detailed Results", expanded=False):
+                    for pmid, entry in st.session_state["verified_results"].items():
+                        if entry.get("status") != "ok":
+                            continue
+
+                        result = entry["result"]
+                        features = result.get("sequence_features", [])
+
+                        st.markdown(f"**PMID: {pmid}**")
+
+                        for idx, feature in enumerate(features, 1):
+                            verification = feature.get("judge_verification")
+                            if not verification:
+                                continue
+
+                            verdict = verification.get("verdict", "UNKNOWN")
+                            verdict_icon = {"PASS": "✅", "WARN": "⚠️", "FAIL": "❌"}.get(verdict, "❓")
+
+                            # Handle both new schema and legacy schema
+                            feat_obj = feature.get("feature", {})
+                            if isinstance(feat_obj, dict):
+                                mutation = feat_obj.get("name_or_label", "Unknown")
+                            else:
+                                mutation = feature.get("mutation") or feature.get("target_token", "Unknown")
+                            protein = feature.get("protein", "Unknown")
+
+                            with st.container():
+                                st.markdown(f"{verdict_icon} **Feature {idx}: {mutation}** ({protein})")
+                                st.caption(f"Overall Score: {verification.get('overall_score', 0):.2f} | Verdict: {verdict}")
+
+                                # Show feedback
+                                feedback = verification.get("feedback", "")
+                                if feedback:
+                                    st.info(feedback)
+
+                                # Show issues if any
+                                issues = verification.get("issues_found", [])
+                                if issues:
+                                    st.warning("Issues: " + ", ".join(issues))
+
+                                st.markdown("---")
+    else:
+        st.info("Run LLM extraction first (Section 3) before using judge verification.")
+
 
 
 if __name__ == "__main__":

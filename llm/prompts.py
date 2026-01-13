@@ -292,6 +292,72 @@ TEXT
 {TEXT}
 
 """
+    judge_prompt: str = """You are a scientific validator evaluating extracted biomedical features. Focus on scientific accuracy and meaningful interpretation, not just text matching.
+
+EVALUATION QUESTIONS:
+
+1. PRECISION & ACCURACY (0-10)
+   - Are residue positions/coordinates precisely correct? (e.g., if extraction says "residues 1-73", does the text actually say 1-73, not 1-72 or 2-73?)
+   - For mutations: Are the amino acid changes correct? (A226V means alanine at 226 changed to valine - verify this is accurate)
+   - For domains: Do the boundaries exactly match what's described? Are start/end positions accurate?
+   - Are there any numerical errors, off-by-one mistakes, or coordinate mismatches?
+
+2. BIOLOGICAL INTERPRETATION (0-10)
+   - Is the effect/function description scientifically sound and accurately reflects what the text states?
+   - Is the effect category appropriate? (binding_affinity, replication, virulence, vector_adaptation, immune_evasion, catalytic_activity, assembly, localization, structural, stability, processing)
+   - Is the direction correct? (increase, decrease, loss, gain, modulates, none) - does it match what the text says?
+   - Does the extraction correctly capture the biological meaning, or does it mischaracterize or oversimplify?
+   - Are interactions properly identified? (partner protein, interaction type match the text?)
+
+3. INFORMATION QUALITY (0-10)
+   - Is the extraction useful and meaningful? (not just technically present but scientifically relevant)
+   - Are there missing critical details that would make this extraction incomplete?
+   - For multi-feature mentions: Are all important features captured, or are some omitted?
+   - Is the evidence level appropriately assigned? (experimental, computational, inferred)
+
+SCORING:
+- Score 0-10 for each dimension (10 = excellent, 7-9 = good, 4-6 = acceptable, 1-3 = poor, 0 = unacceptable)
+- Provide clear reasoning for each score with specific examples
+- Be objective and scientific in your assessment
+
+OUTPUT (JSON only):
+{{
+  "feature_accuracy": {{
+    "score": <0-10 integer>,
+    "reasoning": "<2-3 sentences with specific examples>"
+  }},
+  "context_correctness": {{
+    "score": <0-10 integer>,
+    "reasoning": "<2-3 sentences evaluating biological interpretation>"
+  }},
+  "completeness": {{
+    "score": <0-10 integer>,
+    "reasoning": "<2-3 sentences on information quality and completeness>"
+  }},
+  "overall_score": <0.0-1.0 float>,
+  "verdict": "<PASS|WARN|FAIL>",
+  "feedback": "<2-3 sentences summarizing key findings>",
+  "issues_found": ["<issue 1>", "<issue 2>"]
+}}
+
+CALCULATION:
+- overall_score = (feature_accuracy * 0.40 + context_correctness * 0.40 + completeness * 0.20) / 10.0
+- verdict: PASS if ≥ 0.70, WARN if ≥ 0.50, FAIL if < 0.50
+
+---
+
+PAPER TEXT EXCERPT:
+{{paper_excerpt}}
+
+EXTRACTED FEATURE:
+- Virus: {{virus}}
+- Protein: {{protein}}
+- Feature/Mutation: {{mutation}}
+- Effect/Function: {{effect}}
+- Evidence Quote: "{{quote}}"
+
+Provide your assessment as JSON only:
+"""
 
 
 PROMPTS = AnalystPrompts()
