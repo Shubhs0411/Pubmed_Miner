@@ -269,8 +269,12 @@ def run_llm_extraction(
     fetched = [pid for pid, info in papers.items() if info.get("status") == "ok"]
     no_pmc = [pid for pid, info in papers.items() if info.get("status") == "no_pmc_fulltext"]
     errors = [pid for pid, info in papers.items() if info.get("status") == "error"]
-    
-    print_success(f"PMC texts: ✅ {len(fetched)} fetched | ⚠️ {len(no_pmc)} no PMC | ❌ {len(errors)} errors")
+    title_mismatches = [pid for pid, info in papers.items() if info.get("status") == "title_mismatch"]
+
+    print_success(
+        f"PMC texts: ✅ {len(fetched)} fetched | ⚠️ {len(no_pmc)} no PMC | "
+        f"❌ {len(errors)} errors | 🔀 {len(title_mismatches)} title mismatches"
+    )
     
     if len(fetched) == 0:
         print_error("No papers with full text available. Cannot proceed with extraction.")

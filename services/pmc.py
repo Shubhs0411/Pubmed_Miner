@@ -196,6 +196,21 @@ def fetch_pmc_jats_xml(pmcid: str, *, tries: int = 3, sleep_s: float = 0.8) -> s
     raise last_exc or RuntimeError("pmc_efetch_jats_failed")
 
 
+def _extract_jats_article_ids(xml_str: str) -> Dict[str, str]:
+    """Pull <article-id pub-id-type="..."> values straight out of JATS XML."""
+    try:
+        soup = BeautifulSoup(xml_str, "lxml-xml")
+    except Exception:
+        soup = BeautifulSoup(xml_str, "xml")
+    ids: Dict[str, str] = {}
+    for tag in soup.find_all("article-id"):
+        idtype = (tag.get("pub-id-type") or "").strip().lower()
+        val = tag.get_text(strip=True)
+        if idtype and val:
+            ids[idtype] = val
+    return ids
+
+
 def _jats_to_text_and_title(xml_str: str) -> Tuple[str, Optional[str]]:
     """
     Extract comprehensive text from JATS XML.
@@ -348,10 +363,15 @@ def get_pmc_fulltext_with_meta(pmid: str) -> Tuple[Optional[str], str, Optional[
         _LAST_SOURCE[pmid] = "none"
         return None, "", None
     
-    # Verify PMCID maps back to correct PMID
+    # Verify PMCID maps back to correct PMID. NCBI's elink occasionally links a
+    # PMID to a PMCID that actually belongs to a different (real) PMID, e.g. for
+    # corrected/duplicate PMC records. Using it anyway would attribute another
+    # paper's text/features to this PMID, so treat a confirmed mismatch as a
+    # failed fetch rather than silently continuing with the wrong content.
     back = pmcid_to_pmid(pmcid)
     if back and str(back) != str(pmid):
-        pass  # Continue anyway, but noted
+        _LAST_SOURCE[pmid] = "none"
+        return None, "", None
     
     jats_text: Optional[Tuple[str, Optional[str]]] = None
     jats_success = False
@@ -360,6 +380,20 @@ def get_pmc_fulltext_with_meta(pmid: str) -> Tuple[Optional[str], str, Optional[
     try:
         jats_xml = fetch_pmc_jats_xml(pmcid)
         if jats_xml:
+            # Authoritative check: trust the article's own declared identity
+            # over any elink round-trip. Only reject when the XML actually
+            # declares an id (some records omit one) and it disagrees with
+            # what we requested - falling back to HTML for the same pmcid
+            # would just serve the same wrong article, so bail out entirely.
+            article_ids = _extract_jats_article_ids(jats_xml)
+            declared_pmid = article_ids.get("pmid")
+            declared_pmc = re.sub(r"^PMC", "", article_ids.get("pmc") or article_ids.get("pmcid") or "", flags=re.I)
+            requested_pmc = re.sub(r"^PMC", "", str(pmcid), flags=re.I)
+
+            if (declared_pmid and str(declared_pmid) != str(pmid)) or (declared_pmc and declared_pmc != requested_pmc):
+                _LAST_SOURCE[pmid] = "none"
+                return None, "", None
+
             j_text, j_title = _jats_to_text_and_title(jats_xml)
             if j_text and len(j_text) >= MIN_JATS_BODY_CHARS:
                 jats_text = (j_text, j_title)

@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import os
 import time
+from difflib import SequenceMatcher
 from typing import Dict, List
 
 import pandas as pd
 
 from llm.unified import run_on_paper
 from services.pmc import get_pmc_fulltext_with_meta, get_last_fetch_source
+from services.pubmed import esummary
+
+TITLE_MATCH_THRESHOLD = 0.4
 
 
 def _is_truthy(value) -> bool:
@@ -76,8 +80,38 @@ def fetch_all_fulltexts(pmids: List[str],
         out[pmid] = entry
         if delay_ms:
             time.sleep(delay_ms / 1000.0)
-            
+
+    _flag_title_mismatches(out)
     return out
+
+
+def _flag_title_mismatches(papers: Dict[str, Dict]) -> None:
+    """
+    Cross-check each fetched full-text title against PubMed's own esummary title
+    for that PMID. A confirmed low-similarity title means the fetched content
+    (despite passing the PMCID/PMID identity checks) doesn't actually correspond
+    to what PubMed says this PMID is - reclassify it out of "ok" so it never
+    reaches LLM extraction or the CSV.
+    """
+    ok_pmids = [pmid for pmid, entry in papers.items()
+                if entry.get("status") == "ok" and entry.get("title")]
+    if not ok_pmids:
+        return
+
+    pubmed_meta = esummary(ok_pmids)
+
+    for pmid in ok_pmids:
+        pubmed_title = (pubmed_meta.get(pmid, {}) or {}).get("title")
+        fetched_title = papers[pmid].get("title")
+        if not pubmed_title or not fetched_title:
+            continue  # can't verify without both titles - leave as-is
+
+        ratio = SequenceMatcher(None, pubmed_title.lower(), fetched_title.lower()).ratio()
+        if ratio < TITLE_MATCH_THRESHOLD:
+            papers[pmid]["status"] = "title_mismatch"
+            papers[pmid]["error"] = (
+                f"Title mismatch (similarity={ratio:.2f}): PubMed title vs fetched full-text title"
+            )
 
 
 
