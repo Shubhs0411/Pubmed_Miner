@@ -19,6 +19,7 @@ from services.pubmed import (
 )
 from pipeline.batch_analyze import fetch_all_fulltexts, analyze_texts
 from pipeline.simple_csv import raw_to_csv
+from llm.quota import QuotaExhaustedError
 
 # Import prompts for editing
 from llm.prompts import PROMPTS
@@ -554,6 +555,11 @@ def main():
     
     # Run LLM button
     selected_pmids = st.session_state.get("selected_pmids", [])
+    resume_previous = st.checkbox(
+        "Resume previous run (skip papers already analyzed)",
+        value=False,
+        help="Use after a run stopped on the daily LLM quota. Finished papers are kept; only the rest are sent to the model.",
+    )
     run_llm = st.button("🚀 Run LLM", type="primary", disabled=(len(selected_pmids) == 0))
     
     if run_llm:
@@ -563,8 +569,11 @@ def main():
             st.warning("No PMIDs selected. Please select PMIDs in Section 2.")
             st.stop()
         
-        st.session_state["batch_results"] = {}
-        st.session_state["llm_log"] = []
+        # Resume: keep papers that already finished in an earlier run (e.g. one that
+        # stopped on the daily Gemini quota) and only analyze the rest.
+        if not resume_previous:
+            st.session_state["batch_results"] = {}
+            st.session_state["llm_log"] = []
         
         # Validate API key
         api_key = api_key.strip() if api_key else ""
@@ -619,9 +628,15 @@ def main():
         
         total = len(ok_pmids_this_run)
         
+        quota_stopped_at = None
         for i, pmid in enumerate(ok_pmids_this_run, start=1):
             title = papers[pmid].get("title") or ""
             pmcid = papers[pmid].get("pmcid") or ""
+            if resume_previous and batch_results.get(pmid, {}).get("status") == "ok":
+                llm_log.append(f"[{i}/{total}] PMID {pmid} already analyzed, skipping")
+                _persist("llm_log", llm_log)
+                prog.progress(int(i * 100 / total), text=f"Progress: {i}/{total}")
+                continue
             log_line = f"[{i}/{total}] Analyzing PMID {pmid} ({pmcid}) – {title[:60]}"
             llm_log.append(log_line)
             _persist("llm_log", llm_log)
@@ -640,7 +655,36 @@ def main():
                 
                 batch_results.update(single_dict)
                 _persist("batch_results", batch_results)
+                usage = (single_dict.get(pmid, {}).get("result") or {}).get("llm_usage")
+                if usage:
+                    llm_log.append(
+                        f"   ↳ {usage.get('calls', 0)} calls, "
+                        f"{usage.get('input_tokens', 0):,} in / {usage.get('output_tokens', 0):,} out tokens"
+                        + (f", {usage['retries']} retries" if usage.get("retries") else "")
+                        + (f", {usage['truncated_outputs']} truncated outputs" if usage.get("truncated_outputs") else "")
+                    )
+                    _persist("llm_log", llm_log)
                         
+            except QuotaExhaustedError as e:
+                # Daily cap hit: every remaining paper would fail the same way.
+                quota_stopped_at = i
+                remaining = ok_pmids_this_run[i - 1:]
+                for rp in remaining:
+                    batch_results[rp] = {
+                        "status": "pending_quota",
+                        "pmcid": papers[rp].get("pmcid"),
+                        "title": papers[rp].get("title"),
+                        "error": "Not analyzed: daily LLM quota exhausted",
+                    }
+                _persist("batch_results", batch_results)
+                llm_log.append(f"   ↳ STOPPED: daily quota exhausted at PMID {pmid}. "
+                               f"{len(remaining)} paper(s) left for resume.")
+                _persist("llm_log", llm_log)
+                log_box.code("\n".join(llm_log[-10:]), language="text")
+                st.error(f"Daily LLM quota exhausted after {i - 1} of {total} papers. "
+                         f"Results so far are kept and exportable. Tick 'Resume previous run' "
+                         f"after the quota resets to finish the remaining {len(remaining)}.\n\n{e}")
+                break
             except Exception as e:
                 err_line = f"   ↳ ERROR on PMID {pmid}: {e}"
                 llm_log.append(err_line)
@@ -649,7 +693,8 @@ def main():
             
             prog.progress(int(i * 100 / total), text=f"Progress: {i}/{total}")
         
-        st.success("✅ LLM extraction complete!")
+        if quota_stopped_at is None:
+            st.success("✅ LLM extraction complete!")
     
     # CSV Export section (always visible if results exist, updates when filter toggle changes)
     if st.session_state.get("batch_results"):
