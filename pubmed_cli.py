@@ -24,6 +24,7 @@ from services.pubmed import (
     esearch_reviews, esearch_all, esummary, parse_pubdate_interval, overlaps
 )
 from pipeline.batch_analyze import fetch_all_fulltexts, analyze_texts
+from llm.quota import QuotaExhaustedError
 from pipeline.simple_csv import raw_to_csv
 from llm.prompts import PROMPTS
 
@@ -316,7 +317,22 @@ def run_llm_extraction(
                 paper_pause_sec=paper_pause_sec,
             )
             batch_results.update(single_dict)
-            print("✓")
+            usage = (single_dict.get(pmid, {}).get("result") or {}).get("llm_usage") or {}
+            print(f"✓ ({usage.get('calls', 0)} calls, {usage.get('input_tokens', 0):,} in / "
+                  f"{usage.get('output_tokens', 0):,} out tokens)" if usage else "✓")
+        except QuotaExhaustedError as e:
+            remaining = fetched[i - 1:]
+            for rp in remaining:
+                batch_results[rp] = {
+                    "status": "pending_quota",
+                    "pmcid": papers[rp].get("pmcid"),
+                    "title": papers[rp].get("title"),
+                    "error": "Not analyzed: daily LLM quota exhausted",
+                }
+            print("✗ daily quota exhausted")
+            print_error(f"Stopped after {i - 1}/{len(fetched)} papers: {e}")
+            print_info(f"{len(remaining)} paper(s) marked pending_quota; finished results are still exported.")
+            break
         except Exception as e:
             print(f"✗ Error: {e}")
     

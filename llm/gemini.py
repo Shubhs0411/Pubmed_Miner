@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import random
 import time
 import threading
 from time import monotonic as _mono
@@ -11,6 +12,7 @@ from typing import List, Dict, Any, Optional
 
 # Import ALL shared utilities
 from llm import utils
+from llm import quota
 
 # Config
 try:
@@ -22,8 +24,19 @@ except Exception:
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
 
-GEMINI_RPM = int(os.getenv("GEMINI_RPM", "15"))
-GEMINI_TPM = int(os.getenv("GEMINI_TPM", "250000"))
+GEMINI_RPM = int(os.getenv("GEMINI_RPM", "10"))
+GEMINI_TPM = int(os.getenv("GEMINI_TPM", "180000"))
+GEMINI_MAX_RETRIES = int(os.getenv("GEMINI_MAX_RETRIES", "5"))
+GEMINI_BACKOFF_BASE_SEC = float(os.getenv("GEMINI_BACKOFF_BASE_SEC", "10"))
+GEMINI_MAX_OUTPUT_TOKENS = int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "8192"))
+
+# Running totals for the current process; batch code reads snapshots per paper.
+USAGE = quota.UsageCounter()
+_MODEL_NAME = DEFAULT_MODEL
+
+
+def _model_name() -> str:
+    return _MODEL_NAME
 
 try:
     import google.generativeai as genai
@@ -98,30 +111,80 @@ if "_gemini_complete" not in globals():
             genai.configure(api_key=current_key)
             _model = genai.GenerativeModel(DEFAULT_MODEL)
         
-        try:
-            _rpm_gate()
-        except Exception:
-            pass
-        try:
-            _tpm_gate(_approx_tokens(prompt))
-        except Exception:
-            pass
+        attempt = 0
+        while True:
+            try:
+                _rpm_gate()
+            except Exception:
+                pass
+            try:
+                _tpm_gate(_approx_tokens(prompt))
+            except Exception:
+                pass
 
-        resp = _model.generate_content(
-            [prompt],
-            generation_config={
-                "max_output_tokens": max_output_tokens,
-                "temperature": 0.0,
-            },
-        )
-        text = getattr(resp, "text", None)
-        if not text:
-            cand = getattr(resp, "candidates", None)
-            if cand:
-                try:
-                    text = cand[0].content.parts[0].text
-                except Exception:
-                    text = ""
+            try:
+                resp = _model.generate_content(
+                    [prompt],
+                    generation_config={
+                        "max_output_tokens": max_output_tokens,
+                        "temperature": 0.0,
+                    },
+                )
+                break
+            except Exception as e:
+                # Daily cap: retrying won't help until the quota resets.
+                if quota.is_daily_quota_error(e):
+                    raise quota.QuotaExhaustedError(
+                        f"Gemini daily quota exhausted for model '{_model_name()}'. "
+                        f"Finished papers are kept; resume after the quota resets "
+                        f"(midnight Pacific) or move the API project to a paid tier. "
+                        f"Details: {e}"
+                    ) from e
+                # Per-minute cap or server hiccup: wait and retry.
+                if (quota.is_rate_limit_error(e) or quota.is_transient_error(e)) and attempt < GEMINI_MAX_RETRIES:
+                    attempt += 1
+                    delay = quota.retry_delay_seconds(e)
+                    if delay is None:
+                        delay = min(GEMINI_BACKOFF_BASE_SEC * (2 ** (attempt - 1)), 120.0)
+                    delay += random.uniform(0, 1.0)  # jitter
+                    USAGE.add(retries=1)
+                    print(f"[gemini] {type(e).__name__}; retry {attempt}/{GEMINI_MAX_RETRIES} "
+                          f"in {delay:.1f}s", flush=True)
+                    time.sleep(delay)
+                    continue
+                raise
+
+        # Usage accounting (real counts from the API, not estimates)
+        in_tok = out_tok = 0
+        um = getattr(resp, "usage_metadata", None)
+        if um is not None:
+            in_tok = int(getattr(um, "prompt_token_count", 0) or 0)
+            out_tok = int(getattr(um, "candidates_token_count", 0) or 0)
+
+        # Detect truncated output: a cut-off JSON array silently becomes 0 features.
+        truncated = 0
+        cand = getattr(resp, "candidates", None) or []
+        if cand:
+            fr = getattr(cand[0], "finish_reason", None)
+            fr_name = getattr(fr, "name", str(fr))
+            if fr_name == "MAX_TOKENS" or fr == 2:
+                truncated = 1
+                print(f"[gemini] WARNING: output hit max_output_tokens={max_output_tokens}; "
+                      f"JSON may be cut off and features lost. Raise GEMINI_MAX_OUTPUT_TOKENS "
+                      f"or use smaller chunks.", flush=True)
+        USAGE.add(calls=1, input_tokens=in_tok, output_tokens=out_tok, truncated_outputs=truncated)
+
+        # resp.text raises ValueError (not AttributeError) when there are no parts,
+        # e.g. a safety block, so it must be wrapped.
+        try:
+            text = resp.text
+        except Exception:
+            text = ""
+        if not text and cand:
+            try:
+                text = cand[0].content.parts[0].text
+            except Exception:
+                text = ""
         return text or ""
 
 
@@ -163,6 +226,8 @@ def run_on_paper(paper_text: str, meta: Optional[Dict[str, Any]] = None) -> Dict
     if model_name != DEFAULT_MODEL:
         os.environ["GEMINI_MODEL"] = model_name
     # Recreate model with current API key and model name
+    global _MODEL_NAME
+    _MODEL_NAME = model_name
     _model = genai.GenerativeModel(model_name)
     
     pmid = meta.get("pmid")
@@ -177,7 +242,14 @@ def run_on_paper(paper_text: str, meta: Optional[Dict[str, Any]] = None) -> Dict
     max_chunks = int(meta.get("max_chunks") or 4)
 
     chunks = list(utils.chunk_text(text_norm, max_chars=chunk_chars, overlap=overlap_chars))
+    chunks_total = len(chunks)
+    if chunks_total > max_chunks:
+        # Previously silent: the tail of long papers was never sent to the model.
+        print(f"[gemini] WARNING: PMID {pmid}: paper split into {chunks_total} chunks but "
+              f"max_chunks={max_chunks}; only the first {max_chunks} are analyzed. "
+              f"Pass max_chunks in meta to cover the full text.", flush=True)
     chunks = chunks[:max_chunks] if chunks else [text_norm]
+    usage_before = USAGE.snapshot()
 
     all_features: List[Any] = []
     raw_llm_responses: List[Any] = []  # Store truly raw LLM outputs before normalization
@@ -198,7 +270,7 @@ def run_on_paper(paper_text: str, meta: Optional[Dict[str, Any]] = None) -> Dict
             ch, target_token="", pmid=pmid, pmcid=pmcid, 
             token_type="paper", scan_candidates=scan_candidates
         )
-        raw2 = _gemini_complete(prompt2, max_output_tokens=8192)
+        raw2 = _gemini_complete(prompt2, max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS)
         j2 = utils.safe_json_value(raw2)
         
         # Store raw response before any normalization
@@ -263,6 +335,7 @@ def run_on_paper(paper_text: str, meta: Optional[Dict[str, Any]] = None) -> Dict
         },
         "sequence_features": uniq,  # Normalized but not filtered
         "scan_candidates": scan_candidates,
+        "llm_usage": _usage_delta(usage_before, USAGE.snapshot(), chunks_total, len(chunks)),
     }
 
     # Include raw LLM responses if debug mode is enabled
@@ -270,6 +343,14 @@ def run_on_paper(paper_text: str, meta: Optional[Dict[str, Any]] = None) -> Dict
         raw["_raw_llm_responses"] = raw_llm_responses
     
     return raw
+
+
+def _usage_delta(before: dict, after: dict, chunks_total: int, chunks_analyzed: int) -> dict:
+    d = {k: after[k] - before.get(k, 0) for k in after}
+    d["model"] = _model_name()
+    d["chunks_total"] = chunks_total
+    d["chunks_analyzed"] = chunks_analyzed
+    return d
 
 
 # Re-export clean_and_ground from utils for backward compatibility
@@ -280,4 +361,5 @@ __all__ = [
     "run_on_paper",
     "clean_and_ground",
     "DEFAULT_MODEL",
+    "USAGE",
 ]
